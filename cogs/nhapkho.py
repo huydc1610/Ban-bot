@@ -94,6 +94,45 @@ class NhapKhoCog(commands.Cog):
         self.bot = bot
         self.nhapkho_data: dict = load_nhapkho_data()
         self.temp_saved_roles: dict[int, list[int]] = {}
+        self.active_timers: dict[int, tuple[int, asyncio.Task]] = {}
+
+    def _cancel_nhapkho_timer(self, member_id: int) -> None:
+        entry = self.active_timers.pop(member_id, None)
+        if entry is None:
+            return
+        _, task = entry
+        current_task = None
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            pass
+        if task is not current_task and not task.done():
+            task.cancel()
+
+    def _schedule_nhapkho_timer(
+        self,
+        guild: discord.Guild,
+        member_id: int,
+        end_timestamp: int,
+    ) -> None:
+        existing = self.active_timers.get(member_id)
+        if existing is not None:
+            existing_end, existing_task = existing
+            if not existing_task.done() and existing_end == int(end_timestamp):
+                return
+            if not existing_task.done():
+                existing_task.cancel()
+
+        remaining = max(0, int(end_timestamp) - int(time.time()))
+        task = asyncio.create_task(
+            self.resume_nhapkho_timer(
+                guild,
+                member_id,
+                remaining,
+                expected_end_timestamp=int(end_timestamp),
+            )
+        )
+        self.active_timers[member_id] = (int(end_timestamp), task)
 
     def add_nhapkho_member(
         self, member_id: int, reason: str, end_timestamp: int | None, saved_roles: list[int],
@@ -106,8 +145,11 @@ class NhapKhoCog(commands.Cog):
             "log_message_id": log_message_id,
         }
         save_nhapkho_data(self.nhapkho_data)
+        if end_timestamp is None:
+            self._cancel_nhapkho_timer(member_id)
 
     def remove_nhapkho_member(self, member_id: int):
+        self._cancel_nhapkho_timer(member_id)
         if str(member_id) in self.nhapkho_data:
             del self.nhapkho_data[str(member_id)]
             save_nhapkho_data(self.nhapkho_data)
@@ -141,6 +183,7 @@ class NhapKhoCog(commands.Cog):
         if not role_nhapkho or role_nhapkho not in member.roles:
             return False
 
+        self._cancel_nhapkho_timer(member.id)
         await self.restore_roles(guild, member, roles_to_remove=[role_nhapkho])
         await self._delete_log_message(guild, member.id)
         self.remove_nhapkho_member(member.id)
@@ -210,9 +253,28 @@ class NhapKhoCog(commands.Cog):
             if permanent:
                 return
 
-            await asyncio.sleep(seconds)
+            self._cancel_nhapkho_timer(member.id)
+            try:
+                current_task = asyncio.current_task()
+            except RuntimeError:
+                current_task = None
+            if current_task is not None:
+                self.active_timers[member.id] = (int(end_time_timestamp), current_task)
+
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                return
+            finally:
+                existing = self.active_timers.get(member.id)
+                if existing and existing[1] is current_task:
+                    self.active_timers.pop(member.id, None)
 
             member_id = member.id
+            current_info = self.nhapkho_data.get(str(member_id), {})
+            if not current_info or current_info.get("end_timestamp") != end_time_timestamp:
+                return
+
             await self._delete_log_message(guild, member_id)
             member = guild.get_member(member_id)
             if member:
@@ -221,7 +283,7 @@ class NhapKhoCog(commands.Cog):
                 )
             self.remove_nhapkho_member(member_id)
         except Exception as e:
-            print(f"[NhapKho] Lỗi quy trình: {e}")
+            print(f"[NhapKhoCog] Lỗi quy trình cho {member.id}: {e}")
 
     async def _delete_log_message(self, guild: discord.Guild, member_id: int):
         info = self.nhapkho_data.get(str(member_id), {})
@@ -235,15 +297,11 @@ class NhapKhoCog(commands.Cog):
                 except Exception:
                     pass
 
-    async def resume_nhapkho_timer(
-        self, guild: discord.Guild, member_id: int, remaining_seconds: int
-    ):
-        await asyncio.sleep(remaining_seconds)
+    async def _expire_nhapkho_entry(self, guild: discord.Guild, member_id: int, info: dict):
         await self._delete_log_message(guild, member_id)
         member = guild.get_member(member_id)
         if member:
             role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
-            info = self.nhapkho_data.get(str(member_id), {})
             saved = info.get("saved_roles", [])
             roles_to_add = role_ids_to_roles(guild, saved)
             roles_to_remove = [
@@ -256,13 +314,46 @@ class NhapKhoCog(commands.Cog):
                     roles_to_remove=roles_to_remove,
                     reason="Nhap kho expired",
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"[NhapKhoCog] Lỗi trả role khi hết hạn cho {member_id}: {e}")
         self.remove_nhapkho_member(member_id)
+
+    async def resume_nhapkho_timer(
+        self,
+        guild: discord.Guild,
+        member_id: int,
+        remaining_seconds: int,
+        *,
+        expected_end_timestamp: int | None = None,
+    ):
+        current_task = None
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            pass
+        try:
+            await asyncio.sleep(remaining_seconds)
+            info = self.nhapkho_data.get(str(member_id), {})
+            if not info:
+                return
+            end_timestamp = info.get("end_timestamp")
+            if end_timestamp is None:
+                return
+            if expected_end_timestamp is not None and int(end_timestamp) != int(expected_end_timestamp):
+                return
+            if int(end_timestamp) > int(time.time()):
+                return
+
+            await self._expire_nhapkho_entry(guild, member_id, info)
+        except asyncio.CancelledError:
+            return
+        finally:
+            existing = self.active_timers.get(member_id)
+            if existing and existing[1] is current_task:
+                self.active_timers.pop(member_id, None)
 
     @commands.Cog.listener()
     async def on_ready(self):
-        print(f"[NhapKhoCog] Loaded — đang kiểm tra nhapkho data...")
         guild = self.bot.get_guild(config.MAIN_GUILD_ID.id)
         if not guild:
             return
@@ -270,60 +361,36 @@ class NhapKhoCog(commands.Cog):
         now = int(time.time())
         for member_id_str, info in list(self.nhapkho_data.items()):
             member_id = int(member_id_str)
-            end_timestamp = info.get("end_timestamp")
-            remaining = None if end_timestamp is None else end_timestamp - now
-            member = guild.get_member(member_id)
+            try:
+                end_timestamp = info.get("end_timestamp")
+                remaining = None if end_timestamp is None else int(end_timestamp) - now
+                member = guild.get_member(member_id)
 
-            if end_timestamp is None:
-                if member:
-                    role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
-                    if role_nhapkho and role_nhapkho not in member.roles:
-                        try:
+                if end_timestamp is None:
+                    if member:
+                        role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
+                        if role_nhapkho and role_nhapkho not in member.roles:
                             await apply_role_update(
                                 member,
                                 roles_to_add=[role_nhapkho],
                                 reason="Nhap kho permanent resume",
                             )
-                        except Exception:
-                            pass
-                continue
+                    continue
 
-            if remaining <= 0:
-                await self._delete_log_message(guild, member_id)
-                if member:
-                    role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
-                    saved = info.get("saved_roles", [])
-                    roles_to_add = role_ids_to_roles(guild, saved)
-                    roles_to_remove = [
-                        role_nhapkho
-                    ] if role_nhapkho and role_nhapkho in member.roles else []
-                    try:
-                        await apply_role_update(
-                            member,
-                            roles_to_add=roles_to_add,
-                            roles_to_remove=roles_to_remove,
-                            reason="Nhap kho expired",
-                        )
-                    except Exception:
-                        pass
-                self.remove_nhapkho_member(member_id)
-            else:
-                if member:
-                    role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
-                    if role_nhapkho and role_nhapkho not in member.roles:
-                        try:
+                if remaining <= 0:
+                    await self._expire_nhapkho_entry(guild, member_id, info)
+                else:
+                    if member:
+                        role_nhapkho = guild.get_role(config.NHAPKHO_ROLE_ID)
+                        if role_nhapkho and role_nhapkho not in member.roles:
                             await apply_role_update(
                                 member,
                                 roles_to_add=[role_nhapkho],
                                 reason="Nhap kho resume",
                             )
-                        except Exception:
-                            pass
-                asyncio.create_task(
-                    self.resume_nhapkho_timer(guild, member_id, remaining)
-                )
-
-        print(f"[NhapKhoCog] Đã xử lý {len(self.nhapkho_data)} nhapkho entries.")
+                    self._schedule_nhapkho_timer(guild, member_id, int(end_timestamp))
+            except Exception as e:
+                print(f"[NhapKhoCog] Lỗi phục hồi án cho {member_id}: {e}")
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):

@@ -29,6 +29,16 @@ def get_config_mtime() -> float:
 last_mtime = get_config_mtime()
 last_config_check = 0.0
 commands_synced = False
+loaded_cog_names: set[str] = set()
+guild_synced_count = 0
+startup_state = {
+    "ready": False,
+    "steps": {
+        "cogs_load": {"config_key": None, "status": "pending"},
+        "global_commands": {"config_key": None, "status": "pending"},
+        "guild_commands": {"config_key": None, "status": "pending"},
+    },
+}
 
 intents = discord.Intents.default()
 intents.members = True
@@ -87,40 +97,88 @@ INITIAL_COGS = [
 
 
 async def load_cogs():
-    for cog in INITIAL_COGS:
+    step = startup_state["steps"]["cogs_load"]
+    target_cogs = tuple(INITIAL_COGS)
+    if step["status"] == "succeeded" and step["config_key"] == target_cogs:
+        return
+
+    failed_count = 0
+    for cog in target_cogs:
+        if cog in loaded_cog_names:
+            continue
         try:
             await bot.load_extension(cog)
-            print(f"  OK Loaded: {cog}")
+            loaded_cog_names.add(cog)
         except Exception as e:
-            print(f"  ERR Failed to load {cog}: {e}")
+            failed_count += 1
+            print(f"[Startup] cogs_load error target={cog}: {e}")
+
+    step["config_key"] = target_cogs
+    step["status"] = "failed" if failed_count else "succeeded"
+    startup_state["ready"] = all(
+        s["status"] == "succeeded" for s in startup_state["steps"].values()
+    )
+    if failed_count == 0:
+        print(f"[Startup] cogs_load: loaded={len(loaded_cog_names)}/{len(target_cogs)}")
 
 
 @bot.event
 async def on_ready():
-    global commands_synced
-    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    global commands_synced, guild_synced_count
+    global_step = startup_state["steps"]["global_commands"]
+    guild_step = startup_state["steps"]["guild_commands"]
+    cogs_step = startup_state["steps"]["cogs_load"]
 
-    if commands_synced:
-        print("Slash commands already synced; skipping resync.")
-        return
+    was_ready = startup_state["ready"]
+    clear_global = os.getenv("CLEAR_GLOBAL_COMMANDS_ON_STARTUP", "1") == "1"
+    guild_id = getattr(config.MAIN_GUILD_ID, "id", config.MAIN_GUILD_ID)
 
-    print("------ BẮT ĐẦU ĐỒNG BỘ LỆNH ------")
+    global_needs_run = (
+        global_step["status"] != "succeeded"
+        or global_step["config_key"] != clear_global
+    )
+    guild_needs_run = (
+        guild_step["status"] != "succeeded"
+        or guild_step["config_key"] != guild_id
+    )
 
-    if os.getenv("CLEAR_GLOBAL_COMMANDS_ON_STARTUP", "1") == "1":
-        bot.tree.clear_commands(guild=None)
-        await bot.tree.sync(guild=None)
-        print(">> Đã xóa sạch lệnh Global cũ.")
+    if global_needs_run:
+        try:
+            if clear_global:
+                bot.tree.clear_commands(guild=None)
+                await bot.tree.sync(guild=None)
+            global_step["config_key"] = clear_global
+            global_step["status"] = "succeeded"
+        except Exception as e:
+            global_step["config_key"] = clear_global
+            global_step["status"] = "failed"
+            print(f"[Startup] global_commands error: {e}")
 
-    try:
-        synced = await bot.tree.sync(guild=config.MAIN_GUILD_ID)
+    if guild_needs_run:
+        try:
+            synced = await bot.tree.sync(guild=config.MAIN_GUILD_ID)
+            guild_synced_count = len(synced)
+            guild_step["config_key"] = guild_id
+            guild_step["status"] = "succeeded"
+        except Exception as e:
+            guild_step["config_key"] = guild_id
+            guild_step["status"] = "failed"
+            print(f"[Startup] guild_commands error target={guild_id}: {e}")
+
+    commands_synced = (
+        global_step["status"] == "succeeded"
+        and guild_step["status"] == "succeeded"
+    )
+    startup_state["ready"] = (
+        cogs_step["status"] == "succeeded" and commands_synced
+    )
+
+    if startup_state["ready"] and (not was_ready or global_needs_run or guild_needs_run):
         print(
-            f">> Server Chính (ID: {config.MAIN_GUILD_ID.id}): Đã sync {len(synced)} lệnh."
+            f"[Startup] ready: user={bot.user} ({bot.user.id}) "
+            f"cogs={len(loaded_cog_names)}/{len(INITIAL_COGS)} "
+            f"global_cleared={clear_global} guild={guild_id} synced={guild_synced_count}"
         )
-        commands_synced = True
-    except Exception as e:
-        print(f"!! Lỗi Sync Server Chính: {e}")
-
-    print("--------------------------------------")
 
 
 async def main():

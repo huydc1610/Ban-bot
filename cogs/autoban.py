@@ -75,11 +75,7 @@ class AutobanCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        configured_channel_id = watch_channel_id()
-        if configured_channel_id:
-            print(f"[AutobanCog] Loaded — đang theo dõi channel {configured_channel_id}.")
-        else:
-            print("[AutobanCog] Loaded — chưa cấu hình AUTOBAN_CHANNEL_ID.")
+        return
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):

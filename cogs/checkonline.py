@@ -77,7 +77,7 @@ class CheckOnlineCog(commands.Cog):
             return
 
         now = int(time.time())
-        updated = False
+        added = 0
         for member in guild.members:
             if member.bot:
                 continue
@@ -89,12 +89,12 @@ class CheckOnlineCog(commands.Cog):
                     "last_action": ACTION_BOT_INIT,
                     "has_inactive_role": False,
                 }
-                updated = True
+                added += 1
 
-        if updated:
+        if added:
             save_member_data(self.member_data)
+            print(f"[CheckOnline] init: added={added} total={len(self.member_data)}")
         self._initialized = True
-        print(f"[CheckOnline] Đã khởi tạo theo dõi cho {len(self.member_data)} thành viên.")
 
     async def record_activity(self, member: discord.Member, action: str):
         if member.bot or not member.guild:
@@ -159,6 +159,7 @@ class CheckOnlineCog(commands.Cog):
             "already_inactive": 0,
             "role_assigned_errors": 0,
         }
+        changed = False
 
         for member in guild.members:
             if member.bot:
@@ -184,6 +185,7 @@ class CheckOnlineCog(commands.Cog):
                     "last_action": ACTION_BOT_INIT,
                     "has_inactive_role": False,
                 }
+                changed = True
                 stats["active_count"] += 1
                 continue
 
@@ -194,7 +196,9 @@ class CheckOnlineCog(commands.Cog):
                 if inactive_role:
                     if inactive_role in member.roles:
                         stats["already_inactive"] += 1
-                        user_data["has_inactive_role"] = True
+                        if user_data.get("has_inactive_role") is not True:
+                            user_data["has_inactive_role"] = True
+                            changed = True
                     else:
                         try:
                             await member.add_roles(
@@ -202,6 +206,7 @@ class CheckOnlineCog(commands.Cog):
                                 reason=f"CheckOnline: Không tương tác quá {inactive_days} ngày",
                             )
                             user_data["has_inactive_role"] = True
+                            changed = True
                             stats["marked_inactive"] += 1
                         except discord.Forbidden:
                             stats["role_assigned_errors"] += 1
@@ -218,7 +223,8 @@ class CheckOnlineCog(commands.Cog):
             else:
                 stats["active_count"] += 1
 
-        save_member_data(self.member_data)
+        if changed:
+            save_member_data(self.member_data)
         return stats
 
     @tasks.loop(hours=1)
@@ -240,11 +246,10 @@ class CheckOnlineCog(commands.Cog):
         if not guild:
             return
 
-        print("[CheckOnline] Bắt đầu quét kiểm tra thành viên không hoạt động định kỳ...")
         stats = await self.scan_and_update_members(guild)
         print(
-            f"[CheckOnline] Hoàn tất quét: {stats['marked_inactive']} người mới bị gán role inactive, "
-            f"{stats['already_inactive']} đã có role từ trước, {stats['active_count']} đang hoạt động."
+            f"[CheckOnline] cycle: actions={stats['marked_inactive']} errors={stats['role_assigned_errors']} "
+            f"active={stats['active_count']} inactive={stats['already_inactive']}"
         )
 
     @check_inactive_loop.before_loop

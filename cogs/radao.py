@@ -218,6 +218,45 @@ class RadaoCog(commands.Cog):
         self.bot = bot
         self.radao_data: dict = load_radao_data()
         self.temp_saved_roles: dict[int, list[int]] = {}
+        self.active_timers: dict[int, tuple[int, asyncio.Task]] = {}
+
+    def _cancel_radao_timer(self, member_id: int) -> None:
+        entry = self.active_timers.pop(member_id, None)
+        if entry is None:
+            return
+        _, task = entry
+        current_task = None
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            pass
+        if task is not current_task and not task.done():
+            task.cancel()
+
+    def _schedule_radao_timer(
+        self,
+        guild: discord.Guild,
+        member_id: int,
+        end_timestamp: int,
+    ) -> None:
+        existing = self.active_timers.get(member_id)
+        if existing is not None:
+            existing_end, existing_task = existing
+            if not existing_task.done() and existing_end == int(end_timestamp):
+                return
+            if not existing_task.done():
+                existing_task.cancel()
+
+        remaining = max(0, int(end_timestamp) - int(time.time()))
+        task = asyncio.create_task(
+            self.resume_radao_timer(
+                guild,
+                member_id,
+                remaining,
+                expected_end_timestamp=int(end_timestamp),
+            )
+        )
+        self.active_timers[member_id] = (int(end_timestamp), task)
 
     def add_radao_member(
         self,
@@ -237,8 +276,11 @@ class RadaoCog(commands.Cog):
             data["expire_action"] = expire_action
         self.radao_data[str(member_id)] = data
         save_radao_data(self.radao_data)
+        if end_timestamp is None:
+            self._cancel_radao_timer(member_id)
 
     def remove_radao_member(self, member_id: int):
+        self._cancel_radao_timer(member_id)
         if str(member_id) in self.radao_data:
             del self.radao_data[str(member_id)]
             save_radao_data(self.radao_data)
@@ -330,6 +372,7 @@ class RadaoCog(commands.Cog):
         if not role_radao or role_radao not in member.roles:
             return False
 
+        self._cancel_radao_timer(member.id)
         await self.restore_roles(guild, member, roles_to_remove=[role_radao])
         self.remove_radao_member(member.id)
 
@@ -553,35 +596,70 @@ class RadaoCog(commands.Cog):
             if permanent:
                 return channel
 
-            await asyncio.sleep(seconds)
+            self._cancel_radao_timer(member.id)
+            try:
+                current_task = asyncio.current_task()
+            except RuntimeError:
+                current_task = None
+            if current_task is not None:
+                self.active_timers[member.id] = (int(end_time_timestamp), current_task)
+
+            try:
+                await asyncio.sleep(seconds)
+            except asyncio.CancelledError:
+                return channel
+            finally:
+                existing = self.active_timers.get(member.id)
+                if existing and existing[1] is current_task:
+                    self.active_timers.pop(member.id, None)
 
             member_id = member.id
             current_info = self.radao_data.get(str(member_id), {})
-            if current_info.get("end_timestamp") != end_time_timestamp:
+            if not current_info or current_info.get("end_timestamp") != end_time_timestamp:
                 return channel
 
             await self.handle_expired_radao(guild, member_id, current_info)
             return channel
         except Exception as e:
-            print(f"Lỗi quy trình: {e}")
+            print(f"[RadaoCog] Lỗi quy trình cho {member.id}: {e}")
             return None
 
     async def resume_radao_timer(
-        self, guild: discord.Guild, member_id: int, remaining_seconds: int
+        self,
+        guild: discord.Guild,
+        member_id: int,
+        remaining_seconds: int,
+        *,
+        expected_end_timestamp: int | None = None,
     ):
-        await asyncio.sleep(remaining_seconds)
-        info = self.radao_data.get(str(member_id), {})
-        if not info:
-            return
-        end_timestamp = info.get("end_timestamp")
-        if end_timestamp is None or int(end_timestamp) > int(time.time()):
-            return
+        current_task = None
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            pass
+        try:
+            await asyncio.sleep(remaining_seconds)
+            info = self.radao_data.get(str(member_id), {})
+            if not info:
+                return
+            end_timestamp = info.get("end_timestamp")
+            if end_timestamp is None:
+                return
+            if expected_end_timestamp is not None and int(end_timestamp) != int(expected_end_timestamp):
+                return
+            if int(end_timestamp) > int(time.time()):
+                return
 
-        await self.handle_expired_radao(guild, member_id, info)
+            await self.handle_expired_radao(guild, member_id, info)
+        except asyncio.CancelledError:
+            return
+        finally:
+            existing = self.active_timers.get(member_id)
+            if existing and existing[1] is current_task:
+                self.active_timers.pop(member_id, None)
 
     @commands.Cog.listener()
     async def on_ready(self):
-        print(f"[RadaoCog] Loaded — đang kiểm tra radao data...")
         guild = self.bot.get_guild(config.MAIN_GUILD_ID.id)
         if not guild:
             return
@@ -589,43 +667,36 @@ class RadaoCog(commands.Cog):
         now = int(time.time())
         for member_id_str, info in list(self.radao_data.items()):
             member_id = int(member_id_str)
-            end_timestamp = info.get("end_timestamp")
-            member = guild.get_member(member_id)
+            try:
+                end_timestamp = info.get("end_timestamp")
+                member = guild.get_member(member_id)
 
-            if end_timestamp is None:
-                if member:
-                    role_radao = guild.get_role(config.TARGET_ROLE_ID)
-                    if role_radao and role_radao not in member.roles:
-                        try:
+                if end_timestamp is None:
+                    if member:
+                        role_radao = guild.get_role(config.TARGET_ROLE_ID)
+                        if role_radao and role_radao not in member.roles:
                             await apply_role_update(
                                 member,
                                 roles_to_add=[role_radao],
                                 reason="Radao permanent resume",
                             )
-                        except Exception:
-                            pass
-                continue
+                    continue
 
-            remaining = int(end_timestamp) - now
-            if remaining <= 0:
-                await self.handle_expired_radao(guild, member_id, info)
-            else:
-                if member:
-                    role_radao = guild.get_role(config.TARGET_ROLE_ID)
-                    if role_radao and role_radao not in member.roles:
-                        try:
+                remaining = int(end_timestamp) - now
+                if remaining <= 0:
+                    await self.handle_expired_radao(guild, member_id, info)
+                else:
+                    if member:
+                        role_radao = guild.get_role(config.TARGET_ROLE_ID)
+                        if role_radao and role_radao not in member.roles:
                             await apply_role_update(
                                 member,
                                 roles_to_add=[role_radao],
                                 reason="Radao resume",
                             )
-                        except Exception:
-                            pass
-                asyncio.create_task(
-                    self.resume_radao_timer(guild, member_id, remaining)
-                )
-
-        print(f"[RadaoCog] Đã xử lý {len(self.radao_data)} radao entries.")
+                    self._schedule_radao_timer(guild, member_id, int(end_timestamp))
+            except Exception as e:
+                print(f"[RadaoCog] Lỗi phục hồi án cho {member_id}: {e}")
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
